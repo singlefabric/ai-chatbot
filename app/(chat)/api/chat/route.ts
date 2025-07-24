@@ -5,6 +5,7 @@ import {
   smoothStream,
   stepCountIs,
   streamText,
+  type UIMessageStreamWriter,
 } from 'ai';
 import { auth, type UserType } from '@/app/(auth)/auth';
 import { type RequestHints, systemPrompt } from '@/lib/ai/prompts';
@@ -28,19 +29,18 @@ import { myProvider } from '@/lib/ai/providers';
 import { entitlementsByUserType } from '@/lib/ai/entitlements';
 import { postRequestBodySchema, type PostRequestBody } from './schema';
 import { geolocation } from '@vercel/functions';
-import {
-  createResumableStreamContext,
-  type ResumableStreamContext,
-} from 'resumable-stream';
+import { createResumableStreamContext } from 'resumable-stream';
 import { after } from 'next/server';
 import { ChatSDKError } from '@/lib/errors';
 import type { ChatMessage } from '@/lib/types';
-import type { ChatModel } from '@/lib/ai/models';
+import { ChatModelID, type ChatModel } from '@/lib/ai/models';
 import type { VisibilityType } from '@/components/visibility-selector';
 
 export const maxDuration = 60;
 
-let globalStreamContext: ResumableStreamContext | null = null;
+let globalStreamContext: ReturnType<
+  typeof createResumableStreamContext
+> | null = null;
 
 export function getStreamContext() {
   if (!globalStreamContext) {
@@ -73,17 +73,18 @@ export async function POST(request: Request) {
   }
 
   try {
-    const {
-      id,
-      message,
-      selectedChatModel,
-      selectedVisibilityType,
-    }: {
-      id: string;
-      message: ChatMessage;
-      selectedChatModel: ChatModel['id'];
-      selectedVisibilityType: VisibilityType;
-    } = requestBody;
+    const { id, message, selectedChatModel, selectedVisibilityType } =
+      requestBody;
+
+    // Validate that selectedChatModel is a valid ChatModelID
+    if (
+      !Object.values(ChatModelID).includes(selectedChatModel as ChatModelID)
+    ) {
+      return new ChatSDKError('bad_request:api').toResponse();
+    }
+
+    // Now we can safely cast it
+    const validatedChatModel = selectedChatModel as ChatModelID;
 
     const session = await auth();
 
@@ -150,14 +151,19 @@ export async function POST(request: Request) {
     await createStreamId({ streamId, chatId: id });
 
     const stream = createUIMessageStream({
-      execute: ({ writer: dataStream }) => {
+      execute: ({
+        writer: dataStream,
+      }: { writer: UIMessageStreamWriter<ChatMessage> }) => {
         const result = streamText({
-          model: myProvider.languageModel(selectedChatModel),
-          system: systemPrompt({ selectedChatModel, requestHints }),
+          model: myProvider.languageModel(validatedChatModel),
+          system: systemPrompt({
+            selectedChatModel: validatedChatModel,
+            requestHints,
+          }),
           messages: convertToModelMessages(uiMessages),
           stopWhen: stepCountIs(5),
           experimental_activeTools:
-            selectedChatModel === 'chat-model-reasoning'
+            validatedChatModel === ChatModelID.Reasoning
               ? []
               : [
                   'getWeather',
@@ -189,10 +195,11 @@ export async function POST(request: Request) {
           }),
         );
       },
+
       generateId: generateUUID,
-      onFinish: async ({ messages }) => {
+      onFinish: async ({ messages }: { messages: ChatMessage[] }) => {
         await saveMessages({
-          messages: messages.map((message) => ({
+          messages: messages.map((message: ChatMessage) => ({
             id: message.id,
             role: message.role,
             parts: message.parts,
@@ -222,6 +229,9 @@ export async function POST(request: Request) {
     if (error instanceof ChatSDKError) {
       return error.toResponse();
     }
+    // Optionally handle unexpected errors:
+    console.error(error);
+    return new ChatSDKError('bad_request:api').toResponse();
   }
 }
 
